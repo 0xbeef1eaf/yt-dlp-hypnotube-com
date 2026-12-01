@@ -445,6 +445,7 @@ class TestAuthentication:
         cache_file = tmp_path / 'hypnotube' / f'{HypnotubeIE._session_cache_key("hypnofan")}.json'
         assert cache_file.exists()
         assert stat.S_IMODE(os.stat(cache_file).st_mode) == 0o600
+        assert 'supersecret' not in cache_file.read_text()
 
         # Run 2: new YoutubeDL instance restores cached cookie without posting credentials
         ie2, ydl2 = _make_ie(HypnotubeIE, {'cachedir': cache_dir})
@@ -458,6 +459,81 @@ class TestAuthentication:
         mock_post2.assert_not_called()
         assert ie2._get_cookies('https://hypnotube.com').get('PHPSESSID').value == 'sess-secret-token'
         assert getattr(ydl2, '_hypnotube_logged_in_user') == 'hypnofan'
+
+    def test_expired_cached_session_falls_back_to_fresh_login(self, tmp_path):
+        cache_dir = str(tmp_path)
+        future_exp = int(time.time()) + 3600
+
+        # Seed cache with a server-revoked session cookie
+        ie_seed, _ = _make_ie(HypnotubeIE, {'cachedir': cache_dir})
+        ie_seed._set_cookie('hypnotube.com', 'PHPSESSID', 'revoked-token', expire_time=future_exp, secure=True)
+        ie_seed._save_cached_session('hypnofan')
+
+        ie, _ = _make_ie(HypnotubeIE, {'cachedir': cache_dir})
+        login_page = '<form id="login-form"></form>'
+        logged_in_page = '<a href="/logout">Logout</a>'
+
+        def fake_post(*args, **kwargs):
+            ie._set_cookie('hypnotube.com', 'PHPSESSID', 'fresh-token', expire_time=future_exp, secure=True)
+            return logged_in_page, SimpleNamespace(url='https://hypnotube.com/index.php', status=200)
+
+        with (
+            patch.object(ie, '_is_logged_in', return_value=False),
+            patch.object(
+                ie,
+                '_download_hypnotube_webpage_handle',
+                return_value=(login_page, SimpleNamespace(url='https://hypnotube.com/login', status=200)),
+            ),
+            patch.object(ie, '_download_webpage_handle', side_effect=fake_post) as mock_post,
+        ):
+            ie._perform_login('hypnofan', 'supersecret')
+
+        mock_post.assert_called_once()
+        assert ie._get_cookies('https://hypnotube.com').get('PHPSESSID').value == 'fresh-token'
+
+    def test_no_cache_dir_skips_session_cache(self):
+        ie, _ = _make_ie(HypnotubeIE, {'cachedir': False})
+        assert not ie._restore_cached_session('hypnofan')
+        assert not ie._restore_anon_session()
+
+    def test_anonymous_age_gate_session_cached_and_reused_across_runs(self, tmp_path):
+        cache_dir = str(tmp_path)
+        future_exp = int(time.time()) + 86400
+        url = 'https://hypnotube.com/video/julias-secret-151079.html'
+        gate_urlh = SimpleNamespace(url='https://hypnotube.com/age-gate?return=%2Fvideo%2Fjulias-secret-151079.html', status=200)
+        ok_urlh = SimpleNamespace(url=url, status=200)
+
+        # Run 1: completes age-gate and stores PHPSESSID in yt-dlp cache
+        ie1, _ = _make_ie(HypnotubeIE, {'cachedir': cache_dir})
+
+        def fake_age_gate_post(*args, **kwargs):
+            ie1._set_cookie('hypnotube.com', 'PHPSESSID', 'anon-sess-123', expire_time=future_exp, secure=True)
+            return {'blocked': False, 'redirect': url}, SimpleNamespace(status=200)
+
+        with (
+            patch.object(ie1, '_download_webpage_handle', side_effect=[(AGE_GATE_HTML, gate_urlh), (SAMPLE_VIDEO_HTML, ok_urlh)]),
+            patch.object(ie1, '_download_json_handle', side_effect=fake_age_gate_post) as mock_gate1,
+        ):
+            html1 = ie1._download_hypnotube_webpage(url, '151079')
+
+        assert html1 == SAMPLE_VIDEO_HTML
+        mock_gate1.assert_called_once()
+        anon_cache_file = tmp_path / 'hypnotube' / 'session-anon.json'
+        assert anon_cache_file.exists()
+        assert stat.S_IMODE(os.stat(anon_cache_file).st_mode) == 0o600
+
+        # Run 2: new YoutubeDL instance restores PHPSESSID from cache and skips /age-gate
+        ie2, _ = _make_ie(HypnotubeIE, {'cachedir': cache_dir})
+        with (
+            patch.object(ie2, '_download_webpage_handle', return_value=(SAMPLE_VIDEO_HTML, ok_urlh)) as mock_get2,
+            patch.object(ie2, '_download_json_handle') as mock_gate2,
+        ):
+            html2 = ie2._download_hypnotube_webpage(url, '151079')
+
+        assert html2 == SAMPLE_VIDEO_HTML
+        mock_get2.assert_called_once()
+        mock_gate2.assert_not_called()
+        assert ie2._get_cookies('https://hypnotube.com').get('PHPSESSID').value == 'anon-sess-123'
 
 
 class TestVideoExtraction:

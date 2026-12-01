@@ -65,7 +65,7 @@ yt-dlp --netrc "https://hypnotube.com/video/..."
 yt-dlp --cookies-from-browser firefox "https://hypnotube.com/video/..."
 ```
 
-Authenticated `PHPSESSID` sessions are persisted in `yt-dlp`'s cache directory (with `0600` permissions) so repeated runs do not re-post credentials until the session expires.
+Authenticated and access-check `PHPSESSID` sessions are cached via `yt-dlp`'s built-in cache (`self.cache` under the `hypnotube` section with `0600` permissions), so repeated runs reuse the session automatically without re-posting credentials or repeating the `/age-gate` check. Standard `yt-dlp` flags (`--cache-dir`, `--no-cache-dir`, `--rm-cache-dir`) work as expected.
 
 ## Development & Testing
 

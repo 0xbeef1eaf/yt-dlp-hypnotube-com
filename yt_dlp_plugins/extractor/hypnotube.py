@@ -97,6 +97,7 @@ class _HypnotubeBaseIE(InfoExtractor):
     _AGE_GATE_URL = 'https://hypnotube.com/age-gate'
     _LOGIN_STATE_ATTR = '_hypnotube_logged_in_user'
     _CACHE_SECTION = 'hypnotube'
+    _ANON_CACHE_KEY = 'session-anon'
 
     @staticmethod
     def _is_hypnotube_domain(domain):
@@ -137,13 +138,12 @@ class _HypnotubeBaseIE(InfoExtractor):
             })
         return exported
 
-    def _save_cached_session(self, username):
+    def _save_cookies_to_cache(self, key):
         if self._downloader is None or not self.cache.enabled:
             return
         cookies = self._export_session_cookies()
         if not any(self._is_session_cookie_name(c['name']) for c in cookies):
             return
-        key = self._session_cache_key(username)
         self.cache.store(self._CACHE_SECTION, key, {
             'cookies': cookies,
             'saved_at': int(time.time()),
@@ -152,23 +152,21 @@ class _HypnotubeBaseIE(InfoExtractor):
             cache_fn = self.cache._get_cache_fn(self._CACHE_SECTION, key, 'json')
             os.chmod(cache_fn, 0o600)
 
-    def _clear_cached_session(self, username):
+    def _clear_cache_key(self, key):
         if self._downloader is None or not self.cache.enabled:
             return
-        key = self._session_cache_key(username)
         with contextlib.suppress(OSError):
             cache_fn = self.cache._get_cache_fn(self._CACHE_SECTION, key, 'json')
             if os.path.exists(cache_fn):
                 os.remove(cache_fn)
 
-    def _restore_cached_session(self, username):
+    def _load_cookies_from_cache(self, key):
         if self._downloader is None or not self.cache.enabled:
-            return False
-        key = self._session_cache_key(username)
+            return []
         cached = self.cache.load(self._CACHE_SECTION, key, default=None)
         raw_cookies = traverse_obj(cached, ('cookies', lambda _, v: isinstance(v, dict)))
         if not raw_cookies:
-            return False
+            return []
 
         now = time.time()
         valid_cookies = []
@@ -194,8 +192,8 @@ class _HypnotubeBaseIE(InfoExtractor):
             })
 
         if not any(self._is_session_cookie_name(c['name']) for c in valid_cookies):
-            self._clear_cached_session(username)
-            return False
+            self._clear_cache_key(key)
+            return []
 
         for c in valid_cookies:
             self._set_cookie(
@@ -207,6 +205,18 @@ class _HypnotubeBaseIE(InfoExtractor):
                 secure=c['secure'],
                 discard=c['discard'],
             )
+        return valid_cookies
+
+    def _save_cached_session(self, username):
+        self._save_cookies_to_cache(self._session_cache_key(username))
+
+    def _clear_cached_session(self, username):
+        self._clear_cache_key(self._session_cache_key(username))
+
+    def _restore_cached_session(self, username):
+        valid_cookies = self._load_cookies_from_cache(self._session_cache_key(username))
+        if not valid_cookies:
+            return False
 
         if self._is_logged_in():
             self.write_debug('Reusing cached Hypnotube session')
@@ -217,6 +227,15 @@ class _HypnotubeBaseIE(InfoExtractor):
             with contextlib.suppress(KeyError):
                 self.cookiejar.clear(c['domain'], c['path'], c['name'])
         self._clear_cached_session(username)
+        return False
+
+    def _restore_anon_session(self):
+        if self._has_session_cookie():
+            return False
+        restored = self._load_cookies_from_cache(self._ANON_CACHE_KEY)
+        if restored:
+            self.write_debug('Reusing cached Hypnotube access-check session')
+            return True
         return False
 
     @staticmethod
@@ -279,8 +298,9 @@ class _HypnotubeBaseIE(InfoExtractor):
                 expected=True,
             )
 
-    def _download_hypnotube_webpage_handle(self, url, video_id, **kwargs):
+    def _download_hypnotube_webpage_handle(self, url, video_id, *, use_anon_cache=True, **kwargs):
         headers = {'Referer': f'{self._ORIGIN}/', **(kwargs.pop('headers', None) or {})}
+        restored_anon = self._restore_anon_session() if use_anon_cache else False
         try:
             html, urlh = self._download_webpage_handle(url, video_id, headers=headers, **kwargs)
         except ExtractorError as err:
@@ -296,8 +316,12 @@ class _HypnotubeBaseIE(InfoExtractor):
             raise
 
         if html is not None and self._is_age_gate_response(html, urlh):
+            if restored_anon:
+                self._clear_cache_key(self._ANON_CACHE_KEY)
             gate_url = str_or_none(getattr(urlh, 'url', None)) or self._AGE_GATE_URL
             self._complete_age_gate(gate_url, url, video_id)
+            if use_anon_cache and not getattr(self._downloader, self._LOGIN_STATE_ATTR, None):
+                self._save_cookies_to_cache(self._ANON_CACHE_KEY)
             html, urlh = self._download_webpage_handle(url, video_id, headers=headers, **kwargs)
             if html is not None and self._is_age_gate_response(html, urlh):
                 raise ExtractorError(
@@ -347,6 +371,7 @@ class _HypnotubeBaseIE(InfoExtractor):
             html, urlh = self._download_hypnotube_webpage_handle(
                 self._PROFILE_CHECK_URL,
                 None,
+                use_anon_cache=False,
                 note='Checking Hypnotube session',
                 errnote='Unable to check Hypnotube session',
                 fatal=False,
@@ -391,6 +416,7 @@ class _HypnotubeBaseIE(InfoExtractor):
         login_page, _ = self._download_hypnotube_webpage_handle(
             self._LOGIN_URL,
             None,
+            use_anon_cache=False,
             note='Downloading Hypnotube login page',
             errnote='Unable to download Hypnotube login page',
         )
