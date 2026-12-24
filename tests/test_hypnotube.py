@@ -268,6 +268,23 @@ class TestAgeGate:
         assert 'timeZone' in body and 'languages' in body
         assert mock_post.call_args[1]['headers']['Origin'] == 'https://hypnotube.com'
 
+    def test_geo_gate_pending_403_completes_age_gate_and_retries(self):
+        ie, _ = _make_ie(HypnotubeIE)
+        body = b'{"ok":false,"error":"geo_gate_pending","redirect":"https:\\/\\/hypnotube.com\\/age-gate?return=%2Fmy-profile"}'
+        err = ExtractorError('HTTP Error 403', cause=_make_http_error(403, body))
+        ok_urlh = SimpleNamespace(url='https://hypnotube.com/my-profile', status=200)
+
+        with (
+            patch.object(ie, '_download_webpage_handle', side_effect=[err, ('<html>profile</html>', ok_urlh)]) as mock_get,
+            patch.object(ie, '_complete_age_gate') as mock_gate,
+        ):
+            html, urlh = ie._download_hypnotube_webpage_handle('https://hypnotube.com/my-profile', None)
+
+        assert html == '<html>profile</html>'
+        assert mock_get.call_count == 2
+        mock_gate.assert_called_once()
+        assert mock_gate.call_args[0][0] == 'https://hypnotube.com/age-gate?return=%2Fmy-profile'
+
     def test_age_gate_blocked_raises_expected_error(self):
         ie, _ = _make_ie(HypnotubeIE)
         gate_urlh = SimpleNamespace(url='https://hypnotube.com/age-gate?return=%2Findex.php', status=200)
@@ -350,7 +367,39 @@ class TestAuthentication:
         assert 'form_key=hid_val' in body_text
         assert call_kwargs['headers']['Origin'] == 'https://hypnotube.com'
         assert call_kwargs['headers']['Referer'] == 'https://hypnotube.com/login'
-        assert call_kwargs['headers']['X-CSRF-Token'] == 'csrf_abc123'
+        assert 'htSiteToken=csrf_abc123' in body_text
+        # A CSRF header would leak onto the post-login redirect and trigger a 403 geo_gate_pending
+        assert 'X-CSRF-Token' not in call_kwargs['headers']
+        assert getattr(ydl, '_hypnotube_logged_in_user') == 'hypnofan'
+
+    def test_login_geo_gate_pending_completes_age_gate(self):
+        ie, ydl = _make_ie(HypnotubeIE)
+        login_page = '<head><meta name="csrf-token" content="tok"></head><form id="login-form"></form>'
+        pending = json.dumps({
+            'ok': False,
+            'error': 'geo_gate_pending',
+            'redirect': 'https://hypnotube.com/age-gate?return=%2Fmy-profile',
+        })
+
+        with (
+            patch.object(ie, '_has_session_cookie', return_value=False),
+            patch.object(
+                ie,
+                '_download_hypnotube_webpage_handle',
+                return_value=(login_page, SimpleNamespace(url='https://hypnotube.com/login', status=200)),
+            ),
+            patch.object(
+                ie,
+                '_download_webpage_handle',
+                return_value=(pending, SimpleNamespace(url='https://hypnotube.com/my-profile', status=403)),
+            ),
+            patch.object(ie, '_complete_age_gate') as mock_gate,
+            patch.object(ie, '_is_logged_in', return_value=True),
+        ):
+            ie._perform_login('HypnoFan', 'secretpass')
+
+        mock_gate.assert_called_once()
+        assert mock_gate.call_args[0][0] == 'https://hypnotube.com/age-gate?return=%2Fmy-profile'
         assert getattr(ydl, '_hypnotube_logged_in_user') == 'hypnofan'
 
     def test_reuses_valid_existing_cookie_session(self):
