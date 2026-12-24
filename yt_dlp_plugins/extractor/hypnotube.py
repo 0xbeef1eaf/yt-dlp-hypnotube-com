@@ -298,6 +298,35 @@ class _HypnotubeBaseIE(InfoExtractor):
                 expected=True,
             )
 
+    @classmethod
+    def _geo_gate_pending_url(cls, body):
+        """Return the age-gate URL when ``body`` is a ``geo_gate_pending`` JSON reply, else None.
+
+        Hypnotube answers requests it considers AJAX (e.g. ones carrying an
+        ``X-CSRF-Token`` header) with ``403 {"error": "geo_gate_pending", "redirect": ...}``
+        instead of a 302 to ``/age-gate`` when the session still has to pass the gate.
+        """
+        if isinstance(body, bytes):
+            body = body.decode('utf-8', 'replace')
+        if not isinstance(body, str) or 'geo_gate_pending' not in body:
+            return None
+        try:
+            data = json.loads(body)
+        except ValueError:
+            return None
+        if not isinstance(data, dict) or data.get('error') != 'geo_gate_pending':
+            return None
+        redirect = url_or_none(data.get('redirect'))
+        if redirect and '/age-gate' in urllib.parse.urlsplit(redirect).path:
+            return redirect
+        return cls._AGE_GATE_URL
+
+    @staticmethod
+    def _read_http_error_body(http_err):
+        with contextlib.suppress(Exception):
+            return http_err.response.read()
+        return None
+
     def _download_hypnotube_webpage_handle(self, url, video_id, *, use_anon_cache=True, **kwargs):
         headers = {'Referer': f'{self._ORIGIN}/', **(kwargs.pop('headers', None) or {})}
         restored_anon = self._restore_anon_session() if use_anon_cache else False
@@ -306,6 +335,17 @@ class _HypnotubeBaseIE(InfoExtractor):
         except ExtractorError as err:
             if isinstance(err.cause, HTTPError):
                 status = err.cause.status
+                gate_url = (
+                    self._geo_gate_pending_url(self._read_http_error_body(err.cause))
+                    if status == 403 else None
+                )
+                if gate_url:
+                    if restored_anon:
+                        self._clear_cache_key(self._ANON_CACHE_KEY)
+                    self._complete_age_gate(gate_url, url, video_id)
+                    if use_anon_cache and not getattr(self._downloader, self._LOGIN_STATE_ATTR, None):
+                        self._save_cookies_to_cache(self._ANON_CACHE_KEY)
+                    return self._download_webpage_handle(url, video_id, headers=headers, **kwargs)
                 if status in (401, 403):
                     self.raise_login_required(
                         msg='This content requires authentication on Hypnotube',
@@ -435,14 +475,18 @@ class _HypnotubeBaseIE(InfoExtractor):
             'Submit': '',
         })
 
+        # Send the CSRF token as a form field like the site's own JS does for form posts.
+        # An X-CSRF-Token header would be carried over onto the post-login redirect, which
+        # makes Hypnotube treat it as AJAX and reply 403 geo_gate_pending instead of
+        # redirecting to the age gate.
+        csrf_token = self._html_search_meta('csrf-token', login_page, default=None)
+        if csrf_token:
+            form_data.setdefault('htSiteToken', csrf_token)
         headers = {
             'Content-Type': 'application/x-www-form-urlencoded',
             'Origin': self._ORIGIN,
             'Referer': self._LOGIN_URL,
         }
-        csrf_token = self._html_search_meta('csrf-token', login_page, default=None)
-        if csrf_token:
-            headers['X-CSRF-Token'] = csrf_token
 
         response_html, urlh = self._download_webpage_handle(
             self._LOGIN_URL,
@@ -455,6 +499,12 @@ class _HypnotubeBaseIE(InfoExtractor):
         )
 
         status = getattr(urlh, 'status', 200)
+        gate_url = self._geo_gate_pending_url(response_html) if status == 403 else None
+        if gate_url:
+            # Credentials were accepted; the new session just has to pass the age gate.
+            self._complete_age_gate(gate_url, self._PROFILE_CHECK_URL, None)
+            response_html, status = None, 200
+
         notif_error = self._extract_notification_error(response_html)
         if notif_error:
             raise ExtractorError(f'Unable to log in: {notif_error}', expected=True)
